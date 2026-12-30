@@ -48,8 +48,13 @@ def norm_cand(c):
     perfectly good Chinese title that merely uses the Japanese middle dot as a
     separator.  Swap it for the Latin middle dot; anything else Japanese still
     fails the kana test.
+
+    Line breaks and tabs inside a title break the one-row-per-line CSV format,
+    so they collapse to a single space.  Only [\\r\\n\\t] is touched — collapsing
+    every whitespace run would rewrite the site's own double spaces.
     """
-    return (c or '').replace('・', '·').strip()
+    c = re.sub(r'[\r\n\t]+', ' ', c or '')
+    return c.replace('・', '·').strip()
 
 
 # ---- worker side ---------------------------------------------------------
@@ -124,6 +129,21 @@ def main():
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(cache, f, ensure_ascii=False, indent=1)
         os.replace(tmp, args.cache)
+
+    # ---- 0. no control characters inside any cell ----------------------
+    # A Chinese translation can come back with a literal newline; inside a
+    # quoted CSV field that leaves a bare LF in a CRLF file and breaks the
+    # one-row-per-line format.
+    cleaned = 0
+    for r in rows:
+        for c in header:
+            v = r.get(c) or ''
+            if any(ch in v for ch in '\r\n\t'):
+                r[c] = re.sub(r'[\r\n\t]+', ' ', v).strip()
+                cleaned += 1
+    if cleaned:
+        print(f'  cells with control characters cleaned: {cleaned}',
+              file=sys.stderr, flush=True)
 
     # ---- 1. drop a Japanese title_zh -----------------------------------
     dropped = 0
@@ -227,6 +247,37 @@ def main():
         else:
             print(f'  translated {done} titles in {time.time() - t0:.0f}s',
                   file=sys.stderr, flush=True)
+
+        # ---- 3b. one retry for the transient failures ------------------
+        # A single engine timeout leaves a row untranslated even though the
+        # next attempt succeeds; retry the misses once rather than reporting
+        # them as a permanent gap.
+        retry_rows = [r for r in pending if not (r['title_zh'] or '').strip()]
+        if retry_rows and not budget_hit:
+            print(f'  retrying {len(retry_rows)} untranslated titles',
+                  file=sys.stderr, flush=True)
+            try:
+                with ProcessPoolExecutor(
+                        max_workers=args.jobs,
+                        initializer=_worker_init,
+                        initargs=(args.mt_work,)) as ex2:
+                    futs = {ex2.submit(
+                        _worker_translate,
+                        (r['code'], (r['title'] or '').strip())): r
+                        for r in retry_rows}
+                    for fut in futs:
+                        r = futs[fut]
+                        try:
+                            code, cand = fut.result()
+                        except Exception:
+                            continue
+                        cand = norm_cand(cand)
+                        if cand and not KANA.search(cand) and HAN.search(cand):
+                            r['title_zh'] = cand
+                            cache[r['code']] = cand
+                            translated += 1
+            except Exception as e:
+                print(f'  retry pool unavailable ({e})', file=sys.stderr)
 
     # ---- 4. write --------------------------------------------------------
     flush_csv()
